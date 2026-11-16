@@ -4798,8 +4798,10 @@ void main() {
             z = THREE.MathUtils.clamp(Math.round(z), 0, depth - 1);
             const initialIndex = indexOf(x, y, z);
             const targets = [];
+            const castsShadows =
+                lighting.localLightParams[lightIndex * 4 + 2] !== 0;
 
-            if (!occupied[initialIndex]) {
+            if (!occupied[initialIndex] || !castsShadows) {
                 targets.push(initialIndex);
             } else {
                 // Lights are commonly parented inside thick lamp Parts. Escape
@@ -4910,7 +4912,6 @@ void main() {
             const index = dequeue();
             const source = index * 3;
             visitNeighbours(index, neighbour => {
-                if (occupied[neighbour]) return;
                 const target = neighbour * 3;
                 const targetZ = Math.floor(neighbour / layer);
                 const targetWithinLayer = neighbour - targetZ * layer;
@@ -4921,6 +4922,9 @@ void main() {
                     const owner = propagatedLightIndex[source + channel];
                     if (owner < 0) continue;
                     const lightOffset = owner * 4;
+                    const castsShadows =
+                        lighting.localLightParams[lightOffset + 2] !== 0;
+                    if (occupied[neighbour] && castsShadows) continue;
                     const range = Math.max(cell, lighting.localLightPositionRange[lightOffset + 3]);
                     const worldX = origin.x + (targetX + 0.5) * cell;
                     const worldY = origin.y + (targetY + 0.5) * cell;
@@ -10486,6 +10490,7 @@ function createPart(w, h, d, x, y, z, options = {}) {
         mass        = 1.0,
         castShadow  = true,
         visible     = true,
+        addToScene  = true,
         shape       = "Block",
     } = options;
 
@@ -10551,7 +10556,11 @@ function createPart(w, h, d, x, y, z, options = {}) {
         castShadow !== false;
     mesh.receiveShadow = true;
     mesh.visible     = visible;
-    scene.add(mesh);
+    // Lua BaseParts are constructed before their Parent is known. Let that
+    // path defer scene registration until Workspace parenting instead of
+    // adding a mesh only to remove it again in createLuaPart().
+    if (addToScene)
+        scene.add(mesh);
 
     // BloxV8 rigid body
     const bodyDesc = anchored
@@ -10919,7 +10928,10 @@ let runtimeAssemblyActivationPaused = false;
 // both redundant and the source of multi-second frame stalls.
 let runtimeBulkPartSyncActive = false;
 const RUNTIME_BULK_PART_SYNC_THRESHOLD = 64;
-const RUNTIME_BULK_PART_SYNC_PER_FRAME = 20;
+// Regenerated boards commonly dirty a few hundred static Parts in one script
+// turn. Apply a useful-sized slice each frame so the map is ready in a couple
+// of frames without forcing the entire physics/render sync into one long task.
+const RUNTIME_BULK_PART_SYNC_PER_FRAME = 128;
 let runtimeAssemblyActivationScheduled = false;
 let runtimeAssemblyActivationPromise = Promise.resolve(0);
 let luaDistanceStreamAuditIndex = 0;
@@ -13927,6 +13939,7 @@ let currentSeatExitYaw = 0;
 
 let playerColliderDisabled = false;
 let characterRespawnTimer = null;
+let voidCharacterDead = false;
 const CHARACTER_RESPAWN_DELAY_MS = 5000;
 
 // Tracks dynamic child-name aliases such as model.Head / workspace.Part.
@@ -15984,19 +15997,19 @@ function translateClonedModelFromPrimaryPartWrite(
         return false;
     }
 
-    let model = primaryPart.Parent;
-
-    while (
-        model &&
-        (
-            model.ClassName !== "Model" ||
-            !sameLuaInstanceIdentity(
-                model.PrimaryPart,
-                primaryPart
-            )
-        )
-    ) {
-        model = model.Parent;
+    // A cloned hierarchy can contain nested Models, and the same BasePart may
+    // be the PrimaryPart of more than one ancestor (Parenting a Part assigns
+    // the first descendant as the implicit primary for each Model). Choose the
+    // outermost cloned Model that owns this PrimaryPart so translating it also
+    // preserves the offsets of sibling/nested Models in the cloned assembly.
+    let model = null;
+    for (let owner = primaryPart.Parent; owner; owner = owner.Parent) {
+        if (
+            owner.ClassName === "Model" &&
+            sameLuaInstanceIdentity(owner.PrimaryPart, primaryPart)
+        ) {
+            model = owner;
+        }
     }
 
     if (
@@ -16212,6 +16225,21 @@ function getPartCFrame(instance) {
     );
 }
 
+function isLuaCFrameValue(value) {
+    if (!value || typeof value !== "object") return false;
+    const cframe = value.__host || value;
+    return Boolean(
+        value.__bloxLuaCFrameWrapper === true ||
+        ("_qx" in cframe && "_qy" in cframe && "_qz" in cframe && "_qw" in cframe) ||
+        ("_rx" in cframe && "_ry" in cframe && "_rz" in cframe &&
+            cframe.Position && typeof cframe.Position === "object")
+    );
+}
+
+function findLuaCFrameArg(args) {
+    return [...(args || [])].reverse().find(isLuaCFrameValue) || null;
+}
+
 function moveLuaPartBy(
     part,
     dx,
@@ -16279,12 +16307,94 @@ function moveModelToCFrame(model, target) {
         // Snapshot first: changing an assembly root may update other members.
         const poses = parts.map(part => [part, mulFrame(delta, cfFrame(getPartCFrame(part)))]);
         for (const [part, frame] of poses) {
-            setEngineMutableValue(part, "Position", createVector3(frame.p.x, frame.p.y, frame.p.z));
-            part.CFrame = makeCFrameFromQuaternion(frame.p.x, frame.p.y, frame.p.z, frame.q);
+            // Update the engine body and render mesh now, as PivotTo is a
+            // synchronous transform operation (the next physics sync must not
+            // be the first time a cloned model appears at its destination).
+            setLuaPartWorldFrame(part, frame);
             markLuaBasePartDirty(part);
         }
         if (model === currentCharacterModel) applyHumanoidRootPartLuaWrites();
     } finally { luaClonedModelTranslationGuards.delete(model); }
+    return true;
+}
+
+// Model:PivotTo uses a separate, permissive path from the legacy
+// SetPrimaryPartCFrame implementation. In imported Luau scripts, the CFrame
+// argument can arrive as a wrapped host value whose quaternion fields are not
+// visible to JavaScript; reading its Position directly keeps translation
+// PivotTo calls working, while retaining rotation whenever the CFrame data is
+// available.
+function pivotLuaModelDirect(model, args) {
+    const values = [...(args || [])].filter(value => value !== model);
+    const target = values[values.length - 1];
+    const targetValue = target?.__host || target;
+    if (!targetValue || typeof targetValue !== "object") return false;
+
+    const targetCFrame = isLuaCFrameValue(target) ? target : null;
+    const targetPosition =
+        targetValue.Position ||
+        targetValue.p ||
+        ("X" in targetValue && "Y" in targetValue && "Z" in targetValue
+            ? targetValue
+            : null);
+    if (!targetPosition || !isFinite(Number(targetPosition.X)) ||
+        !isFinite(Number(targetPosition.Y)) || !isFinite(Number(targetPosition.Z))) {
+        return false;
+    }
+
+    const parts = getModelParts(model);
+    if (!parts.length) return false;
+
+    let root = model.PrimaryPart;
+    if (!root || !parts.some(part => sameLuaInstanceIdentity(part, root))) {
+        root = parts.find(part => part.Name === "HumanoidRootPart") || parts[0];
+    }
+
+    const oldRootFrame = cfFrame(getPartCFrame(root));
+    const nextRootFrame = {
+        p: new THREE.Vector3(
+            Number(targetPosition.X),
+            Number(targetPosition.Y),
+            Number(targetPosition.Z)
+        ),
+        q: targetCFrame
+            ? quaternionFromCFrameValue(targetValue)
+            : oldRootFrame.q.clone()
+    };
+    const delta = mulFrame(nextRootFrame, invFrame(oldRootFrame));
+    const poses = parts.map(part => [
+        part,
+        mulFrame(delta, cfFrame(getPartCFrame(part)))
+    ]);
+
+    luaClonedModelTranslationGuards.add(model);
+    try {
+        for (const [part, frame] of poses) {
+            if (part.__internal?.body && part.__internal?.mesh) {
+                setLuaPartWorldFrame(part, frame);
+            } else {
+                setEngineMutableValue(
+                    part,
+                    "Position",
+                    createVector3(frame.p.x, frame.p.y, frame.p.z)
+                );
+                part.CFrame = makeCFrameFromQuaternion(
+                    frame.p.x,
+                    frame.p.y,
+                    frame.p.z,
+                    frame.q
+                );
+            }
+            markLuaBasePartDirty(part);
+        }
+    } finally {
+        luaClonedModelTranslationGuards.delete(model);
+    }
+
+    if (model.PrimaryPart !== root)
+        model.PrimaryPart = root;
+    if (model === currentCharacterModel)
+        applyHumanoidRootPartLuaWrites();
     return true;
 }
 
@@ -16619,7 +16729,7 @@ function createLuaModel() {
         };
 
     model.GetPivot=(...args)=>model.GetPrimaryPartCFrame();
-    model.PivotTo=(...args)=>moveModelToCFrame(model, args.find(arg => arg && typeof arg === "object" && ("_qx" in arg || "_rx" in arg)));
+    model.PivotTo=(...args)=>pivotLuaModelDirect(model, args);
 
     // Historical lowercase aliases used by archived Roblox scripts.
     model.move =
@@ -21361,17 +21471,18 @@ function getBodyFrame(instance) {
 }
 
 function cfFrame(cf) {
+    const value = cf?.__host || cf;
     return {
         p:
             new THREE.Vector3(
-                Number(cf?.X) || 0,
-                Number(cf?.Y) || 0,
-                Number(cf?.Z) || 0
+                Number(value?.X) || 0,
+                Number(value?.Y) || 0,
+                Number(value?.Z) || 0
             ),
 
         q:
             quaternionFromCFrameValue(
-                cf
+                value
             )
     };
 }
@@ -29253,10 +29364,16 @@ function cloneLuaInstance(source, shallow = false) {
         return null;
     }
 
-    const c =
-        InstanceApi.new(
-            source.ClassName
-        );
+    // Seed classic Parts from the source instead of constructing default
+    // dynamic physics and then replacing size, pose, color and Anchored below.
+    // Cloned anchored tiles no longer create a dynamic body only to swap it
+    // for a fixed body during the next BasePart sync.
+    const canSeedClassicPartFromSource =
+        isA(source, "BasePart") &&
+        ["Part", "WedgePart", "CornerWedgePart", "TrussPart"].includes(source.ClassName);
+    const c = canSeedClassicPartFromSource
+        ? createLuaPart(source.ClassName, source)
+        : InstanceApi.new(source.ClassName);
 
     c.Name =
         source.Name;
@@ -30225,6 +30342,48 @@ function cloneLuaInstanceForScript(source) {
     })();
 }
 
+function canCloneLuaInstanceInline(source) {
+    if (!source || source.__destroyed || source.Archivable === false) return true;
+    return [source, ...getLuaDescendants(source)].length < RUNTIME_MODEL_BATCH_THRESHOLD;
+}
+
+function cloneLuaInstanceInline(source) {
+    if (!source || source.__destroyed || source.Archivable === false) return null;
+    const startedAt = performance.now();
+    try {
+        return finalizePublicLuaClone(cloneLuaInstance(source));
+    } finally {
+        const elapsed = performance.now() - startedAt;
+        runtimeCloneBuildStats.calls++;
+        runtimeCloneBuildStats.totalMs += elapsed;
+        runtimeCloneBuildStats.slowestMs = Math.max(runtimeCloneBuildStats.slowestMs, elapsed);
+    }
+}
+
+let runtimeInlineCloneBatchStartedAt = performance.now();
+const runtimeCloneBuildStats = {
+    calls: 0,
+    totalMs: 0,
+    slowestMs: 0,
+    yieldedBatches: 0
+};
+window.getBloxCloneBuildStats = () => ({ ...runtimeCloneBuildStats });
+window.resetBloxCloneBuildStats = () => {
+    runtimeCloneBuildStats.calls = 0;
+    runtimeCloneBuildStats.totalMs = 0;
+    runtimeCloneBuildStats.slowestMs = 0;
+    runtimeCloneBuildStats.yieldedBatches = 0;
+};
+function shouldYieldRuntimeInlineCloneBatch(batchSize) {
+    if (
+        Number(batchSize) < 128 &&
+        performance.now() - runtimeInlineCloneBatchStartedAt < 20
+    ) return false;
+    runtimeInlineCloneBatchStartedAt = performance.now();
+    runtimeCloneBuildStats.yieldedBatches++;
+    return true;
+}
+
 function destroyLuaInstanceForScript(instance) {
     if (!instance || instance.__destroyed || instance.__destroying) return;
     const nodes = [instance, ...getLuaDescendants(instance)];
@@ -30267,7 +30426,7 @@ function destroyLuaInstanceForScript(instance) {
     })();
 }
 
-function createLuaPart(className = "Part") {
+function createLuaPart(className = "Part", initialProperties = null) {
 
     // Serialized parts are assigned their real Anchored property immediately
     // after Instance.new(). Build them fixed during the import barrier so no
@@ -30278,7 +30437,9 @@ function createLuaPart(className = "Part") {
         window.__bloxRbxPhysicsReleased !== true;
 
     const initialShape =
-        className === "WedgePart"
+        className === "Part" && initialProperties?.Shape
+            ? normalizeClassicPartShape(initialProperties.Shape)
+            : className === "WedgePart"
             ? "Wedge"
             : className === "CornerWedgePart"
                 ? "CornerWedge"
@@ -30286,23 +30447,45 @@ function createLuaPart(className = "Part") {
                     ? "Truss"
                     : "Block";
 
+    const initialSize = initialProperties?.Size || null;
+    const initialPosition = initialProperties?.Position || null;
+    const initialColor = initialProperties?.Color || null;
+    const initialColorHex = initialColor
+        ? ((Math.round((Number(initialColor.R) || 0) * 255) & 255) << 16) |
+          ((Math.round((Number(initialColor.G) || 0) * 255) & 255) << 8) |
+          (Math.round((Number(initialColor.B) || 0) * 255) & 255)
+        : 0xaaaaaa;
+    const initialAnchored = initiallyAnchoredForImport ||
+        initialProperties?.Anchored === true;
+    const initialCanCollide = initialProperties
+        ? initialProperties.CanCollide !== false
+        : true;
+    const initialWidth = initialSize ? Number(initialSize.X) : 4;
+    const initialHeight = initialSize ? Number(initialSize.Y) : 1;
+    const initialDepth = initialSize ? Number(initialSize.Z) : 2;
+    const initialX = initialPosition ? Number(initialPosition.X) : 0;
+    const initialY = initialPosition ? Number(initialPosition.Y) : 0.5;
+    const initialZ = initialPosition ? Number(initialPosition.Z) : 0;
+
     const internal = createPart(
-        4,
-        1,
-        2,
-        0,
-        0.5,
-        0,
+        initialWidth,
+        initialHeight,
+        initialDepth,
+        initialX,
+        initialY,
+        initialZ,
         {
-            color: 0xaaaaaa,
-            anchored: initiallyAnchoredForImport,
-            canCollide: true,
-            shape: initialShape
+            color: initialColorHex,
+            anchored: initialAnchored,
+            canCollide: initialCanCollide,
+            castShadow: initialProperties?.CastShadow !== false,
+            visible: !initialProperties || Number(initialProperties.Transparency ?? 0) < 1,
+            addToScene: false,
+            shape: initialShape,
+            friction: 0.3,
+            restitution: 0.5
         }
     );
-
-    // Don't display it until Parent = workspace.
-    scene.remove(internal.mesh);
 
     const instance = Mutable({
 
@@ -30316,15 +30499,15 @@ function createLuaPart(className = "Part") {
         TouchEnded: createLuaSignal(`${className}.TouchEnded`),
 
         Size: createVector3(
-            4,
-            1,
-            2
+            initialWidth,
+            initialHeight,
+            initialDepth
         ),
 
         Position: createVector3(
-            0,
-            0.5,
-            0
+            initialX,
+            initialY,
+            initialZ
         ),
 
         Orientation: createVector3(
@@ -30339,27 +30522,33 @@ function createLuaPart(className = "Part") {
             0
         ),
 
-        Color: createColor3(
-            170 / 255,
-            170 / 255,
-            170 / 255
-        ),
+        Color: initialColor
+            ? createColor3(
+                Number(initialColor.R) || 0,
+                Number(initialColor.G) || 0,
+                Number(initialColor.B) || 0
+            )
+            : createColor3(170 / 255, 170 / 255, 170 / 255),
 
-        BrickColor: BrickColorApi.new("Medium stone grey"),
+        BrickColor: initialProperties?.BrickColor
+            ? BrickColorApi.new(initialProperties.BrickColor.Name || "Medium stone grey")
+            : BrickColorApi.new("Medium stone grey"),
 
-        Anchored: false,
+        Anchored: initialProperties
+            ? Boolean(initialProperties.Anchored)
+            : false,
 
-        CanCollide: true,
-        CanTouch: true,
-        CanQuery: true,
+        CanCollide: initialCanCollide,
+        CanTouch: initialProperties?.CanTouch !== false,
+        CanQuery: initialProperties?.CanQuery !== false,
         Locked: false,
 
-        Transparency: 0,
+        Transparency: Number(initialProperties?.Transparency) || 0,
 
-        CastShadow: true,
-        Reflectance: 0,
-        Material: "Plastic",
-        MaterialVariant: "",
+        CastShadow: initialProperties?.CastShadow !== false,
+        Reflectance: Number(initialProperties?.Reflectance) || 0,
+        Material: initialProperties?.Material ?? "Plastic",
+        MaterialVariant: String(initialProperties?.MaterialVariant ?? ""),
         RootPriority: 0,
 
         // Phase 3.5 classic physics properties.
@@ -30464,22 +30653,25 @@ function createLuaPart(className = "Part") {
         "__last",
         {
             value: {
-                Size: [4, 1, 2],
+                Size: [initialWidth, initialHeight, initialDepth],
                 Shape: initialShape,
-                Position: [0, 0.5, 0],
+                Position: [initialX, initialY, initialZ],
                 Orientation: [0, 0, 0],
                 Parent: null,
-                Color: 0xaaaaaa,
-                BrickColorName: "Medium stone grey",
-                Anchored: initiallyAnchoredForImport,
-                CanCollide: true,
-                CanTouch: true,
-                CanQuery: true,
+                Color: initialColorHex,
+                BrickColorName: instance.BrickColor?.Name || "Medium stone grey",
+                Anchored: initialAnchored,
+                CanCollide: initialCanCollide,
+                CanTouch: instance.CanTouch,
+                CanQuery: instance.CanQuery,
                 ColliderEnabled: true,
+                // Keep the default visual snapshot here when a source-specific
+                // visual property was not seeded into the native material; the
+                // normal dirty-Part path will apply it exactly once.
                 Transparency: 0,
                 Reflectance: 0,
                 Material: "Plastic",
-                CastShadow: true,
+                CastShadow: instance.CastShadow,
                 Velocity: [0,0,0],
                 RotVelocity: [0,0,0],
                 AssemblyLinearVelocity: [0,0,0],
@@ -30838,10 +31030,10 @@ function createLuaPart(className = "Part") {
 
     instance.GetPivot=(...args)=>instance.CFrame;
     instance.PivotTo=(...args)=>{
-        const cf=args.find(value=>value&&typeof value==="object"&&(value._qx!==undefined||value._rx!==undefined));
+        const cf=findLuaCFrameArg(args);
         if(!cf)return;
-        instance.CFrame=cf;
-        instance.Position=createVector3(Number(cf.X)||0,Number(cf.Y)||0,Number(cf.Z)||0);
+        setLuaPartWorldFrame(instance, cfFrame(cf));
+        markLuaBasePartDirty(instance);
     };
     instance.ApplyImpulse=(...args)=>{
         const impulse=args.find(value=>value&&typeof value==="object"&&"X" in value&&"Y" in value&&"Z" in value);
@@ -35830,7 +36022,7 @@ function guiFontFamily(value) {
         Bodoni:'"BloxBodoni",serif',
         Cartoon:'"BloxComicSans","Comic Sans MS",cursive',
         SciFi:'"BloxSourceSans",Arial,sans-serif'
-    })[String(value)] || '"BloxSourceSans",Arial,sans-serif';
+    })[String(value)] || "sans-serif";
 }
 
 function guiFontWeight(value){return ["ArialBold","SourceSansBold"].includes(String(value))?"700":String(value)==="SourceSansLight"?"300":"400";}
@@ -36601,9 +36793,14 @@ function syncLuaSurfaceGuis(){
     for(const gui of [...luaSurfaceGuis]){
         if(!gui||gui.__destroyed)continue;
         const mesh=gui.__surfaceMesh, material=mesh?.material;
+        // Most runtime-cloned board tiles keep their SurfaceGui disabled until
+        // a tile is revealed. Skip ancestry/mesh resolution for those hidden
+        // canvases; large grids otherwise repeat that work for every tile on
+        // every GUI sync tick.
+        if(!gui.Enabled){if(mesh)mesh.visible=false;continue;}
         const adornee=gui.Adornee || (isA(gui.Parent,"BasePart")?gui.Parent:null);
         const parentMesh=getPartVisualMesh(adornee);
-        if(!mesh||!material||!gui.Enabled||!parentMesh||!isInWorkspace(adornee)){
+        if(!mesh||!material||!parentMesh||!isInWorkspace(adornee)){
             if(mesh)mesh.visible=false;
             continue;
         }
@@ -36613,15 +36810,29 @@ function syncLuaSurfaceGuis(){
         mesh.renderOrder=gui.AlwaysOnTop?100:4;
         const face=String(gui.Face||"Front");
         mesh.position.set(0,0,0);mesh.rotation.set(0,0,0);
-        if(face==="Back"){mesh.position.z=-0.501;mesh.rotation.y=Math.PI;}
-        else if(face==="Right"){mesh.position.x=0.501;mesh.rotation.y=Math.PI/2;}
-        else if(face==="Left"){mesh.position.x=-0.501;mesh.rotation.y=-Math.PI/2;}
-        else if(face==="Top"){mesh.position.y=0.501;mesh.rotation.x=-Math.PI/2;}
-        else if(face==="Bottom"){mesh.position.y=-0.501;mesh.rotation.x=Math.PI/2;}
-        else mesh.position.z=0.501;
-        // The plane is a child of the unit Part mesh, so scale 1 covers exactly
-        // one selected face regardless of the Part's world size.
-        mesh.scale.set(1,1,1);
+        const partSize=adornee.Size||createVector3(1,1,1);
+        const sx=Math.max(0.001,Number(partSize.X)||1);
+        const sy=Math.max(0.001,Number(partSize.Y)||1);
+        const sz=Math.max(0.001,Number(partSize.Z)||1);
+        let faceWidth=sx,faceHeight=sy,normalOffset=sz/2;
+        if(face==="Back"){
+            mesh.position.z=-normalOffset-0.002;mesh.rotation.y=Math.PI;
+        }else if(face==="Right"){
+            faceWidth=sz;normalOffset=sx/2;
+            mesh.position.x=normalOffset+0.002;mesh.rotation.y=Math.PI/2;
+        }else if(face==="Left"){
+            faceWidth=sz;normalOffset=sx/2;
+            mesh.position.x=-normalOffset-0.002;mesh.rotation.y=-Math.PI/2;
+        }else if(face==="Top"){
+            faceHeight=sz;normalOffset=sy/2;
+            mesh.position.y=normalOffset+0.002;mesh.rotation.x=-Math.PI/2;
+        }else if(face==="Bottom"){
+            faceHeight=sz;normalOffset=sy/2;
+            mesh.position.y=-normalOffset-0.002;mesh.rotation.x=Math.PI/2;
+        }else mesh.position.z=normalOffset+0.002;
+        // Part geometry is authored at its actual Size, so the child plane must
+        // match the selected face in local studs instead of remaining 1x1.
+        mesh.scale.set(faceWidth,faceHeight,1);
         mesh.visible=getLuaChildren(gui).some(c=>isA(c,"GuiObject")&&c.Visible!==false);
     }
 }
@@ -36800,13 +37011,46 @@ function billboardExtended(gui){
     return getLuaDescendants(gui).some(c=>c && !c.__destroyed && c.ClassName!=="ImageLabel");
 }
 
+const BILLBOARD_GUI_RENDER_PROPERTIES = [
+    "Visible", "Position", "Size", "AnchorPoint", "BackgroundColor3", "BackgroundTransparency",
+    "BorderColor3", "BorderSizePixel", "Image", "ImageTransparency", "Text",
+    "TextColor3", "TextTransparency", "TextStrokeColor3", "TextStrokeTransparency",
+    "TextSize", "FontSize", "Font", "TextScaled", "TextWrapped",
+    "TextXAlignment", "TextYAlignment", "ZIndex"
+];
+
+function billboardGuiRenderSignature(gui, width, height){
+    const nodes=[];
+    const visit=parent=>{
+        const children=getLuaChildren(parent)
+            .filter(child=>child && !child.__destroyed && isA(child,"GuiObject"))
+            .sort((a,b)=>(Number(a.ZIndex)||1)-(Number(b.ZIndex)||1));
+        for(const child of children){
+            const values=BILLBOARD_GUI_RENDER_PROPERTIES.map(key=>child[key]??null);
+            if(child.ClassName==="ImageLabel"||child.ClassName==="ImageButton"){
+                const id=normalizeLocalTextureId(child.Image);
+                const path=id?getLocalTexturePath(id):"";
+                values.push(Boolean(path && billboardImage(path)?.loaded));
+            }
+            nodes.push([child.ClassName,values]);
+            visit(child);
+        }
+    };
+    visit(gui);
+    return JSON.stringify([width,height,Boolean(gui.Enabled),nodes]);
+}
+
 function billboardRect(o,p){
     const pos=o.Position||createUDim2(), size=o.Size||createUDim2(1,0,1,0);
+    const w=Math.max(0,p.w*(Number(size.X?.Scale)||0)+(Number(size.X?.Offset)||0));
+    const h=Math.max(0,p.h*(Number(size.Y?.Scale)||0)+(Number(size.Y?.Offset)||0));
+    const anchorX=THREE.MathUtils.clamp(Number(o.AnchorPoint?.X)||0,0,1);
+    const anchorY=THREE.MathUtils.clamp(Number(o.AnchorPoint?.Y)||0,0,1);
     return {
-        x:p.x+p.w*(Number(pos.X?.Scale)||0)+(Number(pos.X?.Offset)||0),
-        y:p.y+p.h*(Number(pos.Y?.Scale)||0)+(Number(pos.Y?.Offset)||0),
-        w:Math.max(0,p.w*(Number(size.X?.Scale)||0)+(Number(size.X?.Offset)||0)),
-        h:Math.max(0,p.h*(Number(size.Y?.Scale)||0)+(Number(size.Y?.Offset)||0))
+        x:p.x+p.w*(Number(pos.X?.Scale)||0)+(Number(pos.X?.Offset)||0)-w*anchorX,
+        y:p.y+p.h*(Number(pos.Y?.Scale)||0)+(Number(pos.Y?.Offset)||0)-h*anchorY,
+        w,
+        h
     };
 }
 
@@ -36839,14 +37083,48 @@ function drawBillboardGuiObject(ctx,o,parentRect){
 
     if(o.ClassName==="TextLabel"||o.ClassName==="TextButton"||o.ClassName==="TextBox"){
         ctx.save();
-        const px=guiFontPx(o.FontSize);
-        ctx.font=`${guiFontStyle(o.Font)} ${guiFontWeight(o.Font)} ${px}px ${guiFontFamily(o.Font)}`;
-        ctx.textBaseline="middle";
+        const text=String(o.Text??"");
+        let px=guiFontPx(o.TextSize||o.FontSize);
+        const fontFor=size=>`${guiFontStyle(o.Font)} ${guiFontWeight(o.Font)} ${size}px ${guiFontFamily(o.Font)}`;
+        ctx.font=fontFor(px);
+        if(o.TextScaled&&r.w>0&&r.h>0){
+            const minPx=6,maxPx=Math.max(6,Math.min(256,r.h));
+            let low=minPx,high=maxPx;
+            for(let i=0;i<9;i++){
+                const mid=(low+high)/2;ctx.font=fontFor(mid);
+                const fits=ctx.measureText(text).width<=Math.max(1,r.w-4)&&mid*1.2<=r.h;
+                if(fits)low=mid;else high=mid;
+            }
+            px=Math.floor(low);ctx.font=fontFor(px);
+        }
+        ctx.textBaseline="top";
         const xa=String(o.TextXAlignment);
         ctx.textAlign=xa==="Left"?"left":xa==="Right"?"right":"center";
         const x=xa==="Left"?r.x+2:xa==="Right"?r.x+r.w-2:r.x+r.w/2;
+        const textWidth=Math.max(0,r.w-4),lineHeight=px*1.2;
+        const lines=[];
+        if(o.TextWrapped){
+            for(const paragraph of text.split(/\r?\n/)){
+                let line="";
+                for(const word of paragraph.split(/\s+/)){
+                    const next=line?`${line} ${word}`:word;
+                    if(line&&ctx.measureText(next).width>textWidth){lines.push(line);line=word;}else line=next;
+                }
+                lines.push(line);
+            }
+        }else lines.push(text);
+        const totalHeight=lines.length*lineHeight;
+        const ya=String(o.TextYAlignment);
+        let y=ya==="Top"?r.y+2:ya==="Bottom"?r.y+r.h-totalHeight-2:r.y+(r.h-totalHeight)/2;
         ctx.fillStyle=color3ToCss(o.TextColor3,1-THREE.MathUtils.clamp(Number(o.TextTransparency)||0,0,1));
-        ctx.fillText(String(o.Text??""),x,r.y+r.h/2,Math.max(0,r.w-4));
+        const strokeAlpha=1-THREE.MathUtils.clamp(Number(o.TextStrokeTransparency??1),0,1);
+        if(strokeAlpha>0.001){ctx.strokeStyle=color3ToCss(o.TextStrokeColor3,strokeAlpha);ctx.lineWidth=Math.max(1,px/10);}
+        ctx.beginPath();
+        for(const line of lines){
+            if(y+lineHeight>r.y+r.h+1)break;
+            if(strokeAlpha>0.001)ctx.strokeText(line,x,y+lineHeight*0.82,textWidth);
+            ctx.fillText(line,x,y+lineHeight*0.82,textWidth);y+=lineHeight;
+        }
         ctx.restore();
     }
 
@@ -36858,11 +37136,17 @@ function drawBillboardGuiObject(ctx,o,parentRect){
 
 function renderExtendedBillboardGui(gui,material){
     const rec=billboardCanvas(gui),ctx=rec.canvas.getContext("2d");
+    const signature=billboardGuiRenderSignature(gui,rec.canvas.width,rec.canvas.height);
+    if(rec.signature===signature){
+        material.map=rec.texture;
+        return getLuaChildren(gui).some(c=>isA(c,"GuiObject")&&c.Visible!==false);
+    }
     ctx.clearRect(0,0,rec.canvas.width,rec.canvas.height);
     const children=getLuaChildren(gui)
         .filter(c=>isA(c,"GuiObject"))
         .sort((a,b)=>(Number(a.ZIndex)||1)-(Number(b.ZIndex)||1));
     for(const c of children)drawBillboardGuiObject(ctx,c,{x:0,y:0,w:rec.canvas.width,h:rec.canvas.height});
+    rec.signature=signature;
     rec.texture.needsUpdate=true;
     material.map=rec.texture;
     material.color.setHex(0xffffff);
@@ -39130,6 +39414,19 @@ function breakExplosionJoints(
     let count =
         0;
 
+    const killHumanoidFromNeckBreak = humanoid => {
+        if (
+            !humanoid ||
+            humanoid.__destroyed ||
+            humanoid.__dead ||
+            isForceFieldProtectedInstance(humanoid)
+        ) {
+            return false;
+        }
+        humanoid.Health = 0;
+        return true;
+    };
+
     for (
         const joint of
         [...luaJoints]
@@ -39194,12 +39491,49 @@ function breakExplosionJoints(
             distance <=
             radius
         ) {
+            const breaksNeck =
+                String(joint.Name || "").toLowerCase() === "neck" ||
+                joint.Part0?.Name === "Head" ||
+                joint.Part1?.Name === "Head";
+            const humanoid = breaksNeck
+                ? (getExplosionHumanoidForPart(joint.Part0) ||
+                    getExplosionHumanoidForPart(joint.Part1))
+                : null;
+
             destroyLuaInstance(
                 joint
             );
 
+            // Roblox Humanoids die when their Neck connection is broken.
+            // Explosion joint removal must preserve that rule instead of only
+            // leaving the head physically detached.
+            if (humanoid)
+                killHumanoidFromNeckBreak(humanoid);
+
             count++;
         }
+    }
+
+    // The emulator's built-in local R6 is rendered by its native character rig
+    // and does not have Lua Motor6D instances for each limb. Treat the Head's
+    // implicit neck connection as broken when the blast reaches it, so the
+    // normal Humanoid death lifecycle runs just as it does for imported rigs.
+    for (const part of luaInstances) {
+        if (
+            !part || part.__destroyed || part.Name !== "Head" ||
+            !isA(part, "BasePart") || !isInWorkspace(part)
+        ) continue;
+        const humanoid = getExplosionHumanoidForPart(part);
+        if (!humanoid || isForceFieldProtectedInstance(humanoid)) continue;
+        const headPosition = getBasePartWorldPosition(part);
+        if (!headPosition) continue;
+        const distance = getExplosionColliderDistance(
+            position,
+            part.__internal?.collider,
+            headPosition
+        );
+        if (distance <= radius)
+            killHumanoidFromNeckBreak(humanoid);
     }
 
     return count;
@@ -39309,6 +39643,17 @@ function getClassicExplosionFalloff(
         0,
         1
     );
+}
+
+function getExplosionHumanoidForPart(part) {
+    for (let owner = part?.Parent; owner; owner = owner.Parent) {
+        if (owner.ClassName !== "Model") continue;
+        const humanoid = getLuaChildren(owner).find(child =>
+            child?.ClassName === "Humanoid" && !child.__destroyed
+        );
+        if (humanoid) return humanoid;
+    }
+    return null;
 }
 
 
@@ -39448,6 +39793,8 @@ function detonateLuaExplosion(
             });
         }
 
+        const damagedHumanoids = new Set();
+
         for (
             const hit of
             hitParts
@@ -39463,6 +39810,18 @@ function detonateLuaExplosion(
                 hit.part,
                 hit.distance
             );
+
+            // Resolve damage from the hit Instance's containing character/NPC
+            // Model instead of relying only on the emulator's local controller
+            // capsule. Otherwise scripted Humanoids receive the blast force but
+            // never lose health.
+            const humanoid = getExplosionHumanoidForPart(hit.part);
+            if (humanoid && !damagedHumanoids.has(humanoid)) {
+                damagedHumanoids.add(humanoid);
+                const damage = Math.min(100, pressure / 5000) * falloff;
+                if (damage > 0)
+                    humanoid.TakeDamage?.(damage);
+            }
 
             const internal =
                 hit.part.__internal;
@@ -39617,6 +39976,7 @@ function detonateLuaExplosion(
                 );
 
             if (
+                !damagedHumanoids.has(currentPlayerHumanoid) &&
                 distance <=
                 radius
             ) {
@@ -42987,7 +43347,8 @@ function raycastLuaPartsLegacy(
     origin,
     direction,
     ignore = null,
-    maxDistance = null
+    maxDistance = null,
+    queryFilter = null
 ) {
     const o =
         new THREE.Vector3(
@@ -43033,6 +43394,7 @@ function raycastLuaPartsLegacy(
             instance.__destroyed ||
             !isA(instance, "BasePart") ||
             instance.CanQuery === false ||
+            (typeof queryFilter === "function" && !queryFilter(instance)) ||
             !isInWorkspace(instance) ||
             shouldIgnoreInstance(
                 instance,
@@ -43153,7 +43515,8 @@ function raycastLuaParts(
     origin,
     direction,
     ignore = null,
-    maxDistance = null
+    maxDistance = null,
+    queryFilter = null
 ) {
     const o = {
         x:
@@ -43277,6 +43640,7 @@ function raycastLuaParts(
                                 "BasePart"
                             ) &&
                             instance.CanQuery !== false &&
+                            (typeof queryFilter !== "function" || queryFilter(instance)) &&
                             isInWorkspace(
                                 instance
                             ) &&
@@ -43362,7 +43726,8 @@ function raycastLuaParts(
         origin,
         direction,
         ignore,
-        maxDistance
+        maxDistance,
+        queryFilter
     );
 }
 
@@ -44653,7 +45018,9 @@ let classicLocalLightCachedCount = -1;
 // allocating/sorting hundreds of light records at 60-240 Hz. A changed light
 // count bypasses the cache immediately, so map loads and destruction are not
 // delayed by the cadence.
-const CLASSIC_LOCAL_LIGHT_STATE_INTERVAL_MS = 50;
+// Dynamic lights track display refresh; stale 50 ms snapshots looked like
+// flicker when light edits and voxel-light updates landed on alternating frames.
+const CLASSIC_LOCAL_LIGHT_STATE_INTERVAL_MS = 16;
 
 function getClassicLightHostPart(light) {
     let parent =
@@ -49250,6 +49617,15 @@ function convertClassicImportedScriptSource(source) {
     s=s.replace(/:[ \t]*(?:children|getchildren)[ \t]*\(/gi,":GetChildren(");
     s=s.replace(/:[ \t]*getdescendants[ \t]*\(/gi,":GetDescendants(");
 
+    // GetDescendants returns a dense array, not a dictionary. A few imported
+    // scripts use pairs() for it; luau-web's native host-array bridge is
+    // reliably sequential through ipairs(), which also preserves the intended
+    // one-based Instance order.
+    s=s.replace(
+        /\bpairs([ \t]*\([ \t]*[A-Za-z_]\w*(?:[ \t]*\.[ \t]*[A-Za-z_]\w*)*[ \t]*:[ \t]*GetDescendants[ \t]*\([ \t]*\)[ \t]*\))/gi,
+        "ipairs$1"
+    );
+
     // Roblox hierarchy/player query methods always return an array table.
     // During a large live Model transfer the JS/WASM host bridge can briefly
     // surface a non-table sentinel. Old scripts immediately use #/ipairs on
@@ -49495,7 +49871,37 @@ function launchEmbeddedMapScript(instance) {
 let embeddedScriptStartupSchedulerRunning = false;
 let embeddedModuleStartupRegistrationPending = false;
 let lastEmbeddedScriptDiscoveryMs = -Infinity;
+let initialPlayerAddedDispatched = false;
 const EMBEDDED_SCRIPT_DISCOVERY_INTERVAL_MS = 250;
+
+function dispatchInitialPlayerAddedAfterScriptsStart() {
+    if (initialPlayerAddedDispatched) return;
+    initialPlayerAddedDispatched = true;
+
+    // This browser emulator creates its local Player before imported Scripts
+    // start. Script coroutines are enqueued asynchronously, so a fixed two-frame
+    // delay can still fire PlayerAdded before a server Script has connected.
+    // Wait until a listener is actually registered (with a bounded fallback for
+    // places that do not use PlayerAdded) before delivering the initial join.
+    let framesWaited=0;
+    const dispatchWhenReady=()=>{
+        framesWaited++;
+        const listeners=luaSignalInternals.get(PlayersApi?.PlayerAdded)?.listeners;
+        let connectedListenerCount=0;
+        if(listeners&&typeof listeners[Symbol.iterator]==="function"){
+            for(const entry of listeners)if(entry?.connected)connectedListenerCount++;
+        }
+        if(connectedListenerCount>0||framesWaited>=120){
+            if(localPlayerApi&&!localPlayerApi.__destroyed&&PlayersApi?.PlayerAdded){
+                console.info(`[RBX Player] Initial PlayerAdded dispatched after ${framesWaited} frame(s); listeners=${connectedListenerCount}.`);
+                fireLuaSignal(PlayersApi.PlayerAdded,localPlayerApi);
+            }
+            return;
+        }
+        requestAnimationFrame(dispatchWhenReady);
+    };
+    requestAnimationFrame(()=>requestAnimationFrame(dispatchWhenReady));
+}
 
 function scheduleEmbeddedMapScriptsAfterLoad(options = {}) {
     if (!activeLuauState || embeddedScriptStartupSchedulerRunning) return 0;
@@ -49640,6 +50046,9 @@ function scheduleEmbeddedMapScriptsAfterLoad(options = {}) {
         try { updateTouchedEvents(); } catch {}
         embeddedScriptStartupInProgress = false;
         embeddedScriptStartupSchedulerRunning = false;
+
+        if (started > 0)
+            dispatchInitialPlayerAddedAfterScriptsStart();
 
         const elapsed = performance.now() - startedAt;
         window.__bloxEmbeddedScriptStartupStats = {
@@ -50806,7 +51215,23 @@ local function modelOperation(operation, instance)
     end
     return __BloxTakeModelJob(id)
 end
-bridge.ModelClone = function(instance) return modelOperation("Clone", instance) end
+local inlineCloneBatchCount = 0
+bridge.ModelClone = function(instance)
+    if __BloxCanCloneInline(instance) then
+        local clone = __BloxCloneInline(instance)
+        inlineCloneBatchCount = inlineCloneBatchCount + 1
+        -- Small repeated clones (runtime-generated grids, debris, effects) are
+        -- created without a scheduler round-trip per Instance. Keep Lua and the
+        -- browser responsive by yielding between bounded batches instead.
+        if __BloxShouldYieldInlineCloneBatch(inlineCloneBatchCount) then
+            inlineCloneBatchCount = 0
+            classicWait(0)
+        end
+        return clone
+    end
+    inlineCloneBatchCount = 0
+    return modelOperation("Clone", instance)
+end
 bridge.ModelMakeJoints = function(instance) return modelOperation("MakeJoints", instance) end
 return true
 `;
@@ -51061,6 +51486,9 @@ async function executeLuauScript() {
                 // Pure-JavaScript interpreter scheduler bridge.
                 __BloxSchedulerBridge: LuaSchedulerBridge,
                 __BloxBeginModelJob: beginRuntimeModelJob,
+                __BloxCanCloneInline: canCloneLuaInstanceInline,
+                __BloxCloneInline: cloneLuaInstanceInline,
+                __BloxShouldYieldInlineCloneBatch: shouldYieldRuntimeInlineCloneBatch,
                 __BloxModelJobReady: id => runtimeModelJobs.get(Number(id))?.done === true,
                 __BloxModelJobError: id => runtimeModelJobs.get(Number(id))?.error || null,
                 __BloxTakeModelJob(id) {
@@ -52249,7 +52677,11 @@ function syncHumanoids() {
                 humanoid ===
                 currentPlayerHumanoid
             ) {
-                breakCharacterJoints();
+                if (humanoid.__bloxVoidDeath) {
+                    destroyVoidCharacter(humanoid);
+                } else {
+                    breakCharacterJoints();
+                }
             }
 
             console.log(
@@ -61246,6 +61678,8 @@ function scheduleCharacterRespawn() {
 function rebuildLocalPlayerCharacter(
     playSpawn = true
 ) {
+    voidCharacterDead = false;
+
     resetPlayerGuiFromStarterGui();
     resetLocalBackpackFromStarterPack();
 
@@ -62965,6 +63399,88 @@ function respawnPlayer() {
     );
     console.log("[Void] Player respawned.");
 }
+
+function destroyVoidCharacter(humanoid) {
+    if (
+        !humanoid ||
+        humanoid !== currentPlayerHumanoid ||
+        voidCharacterDead
+    ) {
+        return;
+    }
+
+    voidCharacterDead = true;
+
+    playDeathSound();
+    unseatPlayer(true);
+
+    const oldCharacter = currentCharacterModel;
+    if (oldCharacter && !oldCharacter.__destroyed) {
+        fireLuaSignal(
+            localPlayerApi.CharacterRemoving,
+            oldCharacter
+        );
+    }
+
+    localPlayerApi.Character = null;
+    CameraApi.CameraSubject = null;
+    clearSpawnSelectionBoxes();
+
+    if (oldCharacter && !oldCharacter.__destroyed) {
+        destroyLuaInstance(oldCharacter);
+    }
+
+    currentCharacterModel = null;
+    currentPlayerHumanoid = null;
+    currentHumanoidRootPart = null;
+    characterRagdollBodies.length = 0;
+    characterVisualBindings.length = 0;
+    characterJointsBroken = false;
+
+    // Remove the rendered avatar as well as its DataModel instances. Keep the
+    // player controller object alive so the normal camera can hold its last
+    // focus and the respawn flow can rebuild it cleanly.
+    if (player?.parent) {
+        player.parent.remove(player);
+    }
+
+    for (const key of Object.keys(limbs)) {
+        delete limbs[key];
+    }
+
+    try {
+        delete window.rbx08Anim;
+    } catch {
+        window.rbx08Anim = undefined;
+    }
+
+    setPlayerMainColliderEnabled(false);
+    playerBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    playerBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    playerBody.setGravityScale?.(0, true);
+
+    scheduleCharacterRespawn();
+    console.log("[Void] Character destroyed; respawn scheduled.");
+}
+
+function killPlayerInVoid() {
+    const humanoid = currentPlayerHumanoid;
+
+    if (
+        !humanoid ||
+        humanoid.__destroyed ||
+        humanoid.__dead ||
+        humanoid.__bloxVoidDeath
+    ) {
+        return;
+    }
+
+    // Let syncHumanoids deliver HealthChanged/Died before the character is
+    // destroyed, matching the normal Humanoid death lifecycle.
+    humanoid.__bloxVoidDeath = true;
+    humanoid.Health = 0;
+}
+
 function destroyPhysicsPart(part) {
 
     if (!part)
@@ -62997,7 +63513,7 @@ function updateVoid() {
     if (!isRbxMapPreSpawnLoading()) {
         const playerPos = playerBody.translation();
         if (playerPos.y < VOID_Y) {
-            respawnPlayer();
+            killPlayerInVoid();
         }
     }
 
@@ -63156,6 +63672,20 @@ function updatePlayer(delta) {
 
     if (isRbxMapPreSpawnLoading()) {
         playerState.grounded = false;
+        playerState.climbing = false;
+        playerClimbGraceRemaining = 0;
+        updatePlayerDynamicSupportDominance(true);
+        if (!walkSound.paused) walkSound.pause();
+        if (!fallingSound.paused) {
+            fallingSound.pause();
+            fallingSound.currentTime = 0;
+        }
+        characterHardFallArmed = false;
+        characterFastestFallVelocity = 0;
+        return;
+    }
+
+    if (voidCharacterDead) {
         playerState.climbing = false;
         playerClimbGraceRemaining = 0;
         updatePlayerDynamicSupportDominance(true);
@@ -64500,7 +65030,11 @@ function resolveCameraCollision(
 
                 // Never let the player's R6 body or the occupied vehicle block
                 // its camera; all other world geometry remains an obstruction.
-                cameraIgnoreRoots
+                cameraIgnoreRoots,
+                null,
+                // Camera collision is visual: transparent Parts must not act
+                // like invisible walls, even if their physics collision stays on.
+                instance => Number(instance.Transparency) < 0.98
             );
 
         if (!hit)
@@ -64561,6 +65095,9 @@ function getCameraSubjectWorldPosition() {
         CameraApi.CameraSubject;
 
     if (!subject) {
+        if (!currentCharacterModel || currentCharacterModel.__destroyed) {
+            return null;
+        }
         return getCameraFollowWorldPosition();
     }
 
